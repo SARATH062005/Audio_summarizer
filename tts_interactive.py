@@ -10,8 +10,8 @@ import queue
 import re
 
 # --- Configuration ---
-MODEL_PATH = "model/bryce.onnx"
-CONFIG_PATH = "model/bryce.json"
+MODEL_PATH = "model/en_US-lessac-medium.onnx"
+CONFIG_PATH = "model/en_US-lessac-medium.onnx.json"
 
 class ResponsiveTTSApp:
     def __init__(self, root):
@@ -90,6 +90,26 @@ class ResponsiveTTSApp:
         self.text_input.pack(fill="both", expand=True)
         self.text_input.focus_set()
 
+        # Control Frame (Play/Stop Button)
+        self.controls_frame = tk.Frame(self.root, bg="#0f172a")
+        self.controls_frame.pack(pady=15)
+
+        self.play_btn = tk.Button(
+            self.controls_frame,
+            text="▶ Play Audio",
+            font=("Outfit", 14, "bold"),
+            bg="#10b981",
+            fg="white",
+            relief="flat",
+            activebackground="#059669",
+            activeforeground="white",
+            padx=40,
+            pady=12,
+            cursor="hand2",
+            command=self.toggle_playback
+        )
+        self.play_btn.pack()
+
         # Status Bar
         self.status_label = tk.Label(
             self.root, text="Ready", 
@@ -129,9 +149,11 @@ class ResponsiveTTSApp:
         sentences = self.split_sentences(text)
         
         if start_index < len(sentences):
-            remaining_text = " ".join(sentences[start_index:])
             self.update_status("Adjusting Speed Live...", "#ec4899")
-            threading.Thread(target=self.playback_pipeline, args=(sentences, start_index), daemon=True).start()
+            # Run in a separate thread to not block UI while waiting for lock
+            def restart():
+                threading.Thread(target=self.playback_pipeline, args=(sentences, start_index), daemon=True).start()
+            self.root.after(100, restart) # Small delay to let previous thread exit
 
     def on_key_release(self, event):
         if self.typing_timer:
@@ -168,18 +190,29 @@ class ResponsiveTTSApp:
                 print(f"Worker Error: {e}")
             self.text_queue.task_done()
 
-    def on_enter_press(self, event):
-        text = self.get_current_text()
-        sentences = self.split_sentences(text)
-        
-        if not self.is_playing:
-            threading.Thread(target=self.playback_pipeline, args=(sentences, 0), daemon=True).start()
-        else:
-            # If already playing, maybe stop? For now let's just ignore or restart
+    def toggle_playback(self):
+        if self.is_playing:
             self.stop_playback.set()
             sd.stop()
-            threading.Thread(target=self.playback_pipeline, args=(sentences, 0), daemon=True).start()
-            
+            self.update_status("Stopping...", "#ef4444")
+        else:
+            text = self.get_current_text()
+            if text:
+                sentences = self.split_sentences(text)
+                threading.Thread(target=self.playback_pipeline, args=(sentences, 0), daemon=True).start()
+            else:
+                self.update_status("Enter some text first!", "#f59e0b")
+
+    def update_button_state(self, is_playing):
+        def update():
+            if is_playing:
+                self.play_btn.config(text="⏹ Stop Playing", bg="#ef4444")
+            else:
+                self.play_btn.config(text="▶ Play Audio", bg="#10b981")
+        self.root.after(0, update)
+
+    def on_enter_press(self, event):
+        self.toggle_playback()
         return "break"
 
     def playback_pipeline(self, sentences, start_from=0):
@@ -187,25 +220,30 @@ class ResponsiveTTSApp:
             self.is_playing = True
             self.stop_playback.clear()
             self.update_status("Playing...", "#38bdf8")
+            self.update_button_state(True)
             
-            for i in range(start_from, len(sentences)):
-                if self.stop_playback.is_set():
-                    break
-                
-                self.current_playing_index = i
-                sentence = sentences[i]
-                
-                # Get audio (from cache or live)
-                audio = self.get_audio_for_sentence(sentence)
-                
-                if audio is not None and not self.stop_playback.is_set():
-                    sd.play(audio, self.sample_rate)
-                    sd.wait()
-            
-            if not self.stop_playback.is_set():
+            try:
+                for i in range(start_from, len(sentences)):
+                    if self.stop_playback.is_set():
+                        break
+                    
+                    self.current_playing_index = i
+                    sentence = sentences[i]
+                    
+                    # Get audio (from cache or live)
+                    audio = self.get_audio_for_sentence(sentence)
+                    
+                    if audio is not None and not self.stop_playback.is_set():
+                        sd.play(audio, self.sample_rate)
+                        sd.wait()
+            finally:
                 self.is_playing = False
                 self.current_playing_index = -1
-                self.update_status("Ready", "#10b981")
+                self.update_button_state(False)
+                if self.stop_playback.is_set():
+                    self.update_status("Stopped", "#ef4444")
+                else:
+                    self.update_status("Ready", "#10b981")
 
     def get_audio_for_sentence(self, sentence):
         # Check cache first
